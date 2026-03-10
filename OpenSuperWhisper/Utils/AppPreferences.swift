@@ -58,6 +58,9 @@ final class AppPreferences {
     
     @UserDefault(key: "fluidAudioModelVersion", defaultValue: "v3")
     var fluidAudioModelVersion: String
+
+    @UserDefault(key: "qwen3ModelVariant", defaultValue: "f32")
+    var qwen3ModelVariant: String
     
     @UserDefault(key: "whisperLanguage", defaultValue: "en")
     var whisperLanguage: String

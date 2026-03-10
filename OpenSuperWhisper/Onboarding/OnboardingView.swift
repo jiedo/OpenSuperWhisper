@@ -75,6 +75,8 @@ class OnboardingViewModel: ObservableObject {
                 updatedModel.isDownloaded = modelManager.isModelDownloaded(name: filename)
             case .parakeet(let version):
                 updatedModel.isDownloaded = isFluidAudioModelDownloaded(version: version)
+            case .qwen3(let variant):
+                updatedModel.isDownloaded = isQwen3ModelDownloaded(variant: variant)
             }
             return updatedModel
         }
@@ -88,6 +90,12 @@ class OnboardingViewModel: ObservableObject {
         let asrVersion: AsrModelVersion = version == "v2" ? .v2 : .v3
         let cacheDirectory = AsrModels.defaultCacheDirectory(for: asrVersion)
         return AsrModels.modelsExist(at: cacheDirectory, version: asrVersion)
+    }
+
+    func isQwen3ModelDownloaded(variant: String) -> Bool {
+        let qwen3Variant: Qwen3AsrVariant = variant == "int8" ? .int8 : .f32
+        let cacheDirectory = Qwen3AsrModels.defaultCacheDirectory(variant: qwen3Variant)
+        return Qwen3AsrModels.modelsExist(at: cacheDirectory)
     }
     
     var canContinue: Bool {
@@ -106,6 +114,9 @@ class OnboardingViewModel: ObservableObject {
         case .parakeet(let version):
             AppPreferences.shared.selectedEngine = "fluidaudio"
             AppPreferences.shared.fluidAudioModelVersion = version
+        case .qwen3(let variant):
+            AppPreferences.shared.selectedEngine = "qwen3"
+            AppPreferences.shared.qwen3ModelVariant = variant
         }
     }
 
@@ -126,6 +137,8 @@ class OnboardingViewModel: ObservableObject {
             try await downloadWhisperModel(model: model, url: url)
         case .parakeet(let version):
             try await downloadParakeetModel(model: model, version: version)
+        case .qwen3(let variant):
+            try await downloadQwen3Model(model: model, variant: variant)
         }
     }
     
@@ -289,7 +302,101 @@ class OnboardingViewModel: ObservableObject {
             }
         }
     }
-    
+
+    @MainActor
+    private func downloadQwen3Model(model: OnboardingUnifiedModel, variant: String) async throws {
+        var wasCancelled = false
+
+        downloadTask = Task {
+            do {
+                let qwen3Variant: Qwen3AsrVariant = variant == "int8" ? .int8 : .f32
+
+                guard !Task.isCancelled else {
+                    await MainActor.run {
+                        self.isDownloading = false
+                        self.downloadingModelName = nil
+                        self.downloadProgress = 0.0
+                        if let index = self.unifiedModels.firstIndex(where: { $0.id == model.id }) {
+                            self.unifiedModels[index].downloadProgress = 0.0
+                        }
+                    }
+                    throw CancellationError()
+                }
+
+                let directory = try await Qwen3AsrModels.download(variant: qwen3Variant)
+
+                guard !Task.isCancelled else {
+                    await MainActor.run {
+                        self.isDownloading = false
+                        self.downloadingModelName = nil
+                        self.downloadProgress = 0.0
+                        if let index = self.unifiedModels.firstIndex(where: { $0.id == model.id }) {
+                            self.unifiedModels[index].downloadProgress = 0.0
+                        }
+                    }
+                    throw CancellationError()
+                }
+
+                // Verify models load correctly
+                let manager = Qwen3AsrManager()
+                try await manager.loadModels(from: directory)
+
+                await MainActor.run {
+                    if let index = unifiedModels.firstIndex(where: { $0.id == model.id }) {
+                        unifiedModels[index].isDownloaded = true
+                        unifiedModels[index].downloadProgress = 1.0
+                    }
+                    selectModel(model)
+                    isDownloading = false
+                    downloadingModelName = nil
+                    downloadProgress = 1.0
+                }
+            } catch is CancellationError {
+                wasCancelled = true
+                await MainActor.run {
+                    isDownloading = false
+                    downloadingModelName = nil
+                    downloadProgress = 0.0
+                    if let index = unifiedModels.firstIndex(where: { $0.id == model.id }) {
+                        unifiedModels[index].downloadProgress = 0.0
+                    }
+                }
+            } catch {
+                if Task.isCancelled {
+                    wasCancelled = true
+                    await MainActor.run {
+                        isDownloading = false
+                        downloadingModelName = nil
+                        downloadProgress = 0.0
+                        if let index = unifiedModels.firstIndex(where: { $0.id == model.id }) {
+                            unifiedModels[index].downloadProgress = 0.0
+                        }
+                    }
+                } else {
+                    await MainActor.run {
+                        isDownloading = false
+                        downloadingModelName = nil
+                        downloadProgress = 0.0
+                        if let index = unifiedModels.firstIndex(where: { $0.id == model.id }) {
+                            unifiedModels[index].downloadProgress = 0.0
+                        }
+                    }
+                    throw error
+                }
+            }
+        }
+
+        do {
+            try await downloadTask?.value
+        } catch is CancellationError {
+            wasCancelled = true
+        } catch {
+            if !wasCancelled {
+                throw error
+            }
+        }
+    }
+
     func cancelDownload() {
         downloadTask?.cancel()
         if let modelName = downloadingModelName {
@@ -497,6 +604,11 @@ struct OnboardingUnifiedModelItemView: View {
         if case .parakeet = model.type { return true }
         return false
     }
+
+    var isQwen3: Bool {
+        if case .qwen3 = model.type { return true }
+        return false
+    }
     
     var body: some View {
         HStack {
@@ -517,7 +629,7 @@ struct OnboardingUnifiedModelItemView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
                 
-                if viewModel.isDownloading && viewModel.downloadingModelName == model.name && isParakeet {
+                if viewModel.isDownloading && viewModel.downloadingModelName == model.name && (isParakeet || isQwen3) {
                     ProgressView()
                         .progressViewStyle(CircularProgressViewStyle())
                         .scaleEffect(0.7)

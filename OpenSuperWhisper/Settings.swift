@@ -12,6 +12,8 @@ class SettingsViewModel: ObservableObject {
             AppPreferences.shared.selectedEngine = selectedEngine
             if selectedEngine == "whisper" {
                 loadAvailableModels()
+            } else if selectedEngine == "qwen3" {
+                initializeQwen3Models()
             } else {
                 initializeFluidAudioModels()
             }
@@ -45,6 +47,7 @@ class SettingsViewModel: ObservableObject {
     
     @Published var downloadableModels: [SettingsDownloadableModel] = []
     @Published var downloadableFluidAudioModels: [SettingsFluidAudioModel] = []
+    @Published var downloadableQwen3Models: [SettingsQwen3Model] = []
     @Published var isDownloading: Bool = false
     @Published var downloadProgress: Double = 0.0
     @Published var downloadingModelName: String?
@@ -168,6 +171,7 @@ class SettingsViewModel: ObservableObject {
         loadAvailableModels()
         initializeDownloadableModels()
         initializeFluidAudioModels()
+        initializeQwen3Models()
     }
     
     func initializeFluidAudioModels() {
@@ -188,7 +192,21 @@ class SettingsViewModel: ObservableObject {
         // Проверяем наличие всех необходимых файлов модели
         return AsrModels.modelsExist(at: cacheDirectory, version: asrVersion)
     }
-    
+
+    func initializeQwen3Models() {
+        downloadableQwen3Models = SettingsQwen3Models.availableModels.map { model in
+            var updatedModel = model
+            updatedModel.isDownloaded = isQwen3ModelDownloaded(variant: model.variant)
+            return updatedModel
+        }
+    }
+
+    func isQwen3ModelDownloaded(variant: String) -> Bool {
+        let qwen3Variant: Qwen3AsrVariant = variant == "int8" ? .int8 : .f32
+        let cacheDirectory = Qwen3AsrModels.defaultCacheDirectory(variant: qwen3Variant)
+        return Qwen3AsrModels.modelsExist(at: cacheDirectory)
+    }
+
     func initializeDownloadableModels() {
         let modelManager = WhisperModelManager.shared
         downloadableModels = SettingsDownloadableModels.availableModels.map { model in
@@ -300,6 +318,9 @@ class SettingsViewModel: ObservableObject {
             }
             if let index = downloadableFluidAudioModels.firstIndex(where: { $0.name == modelName }) {
                 downloadableFluidAudioModels[index].downloadProgress = 0.0
+            }
+            if let index = downloadableQwen3Models.firstIndex(where: { $0.name == modelName }) {
+                downloadableQwen3Models[index].downloadProgress = 0.0
             }
         }
         isDownloading = false
@@ -424,6 +445,113 @@ class SettingsViewModel: ObservableObject {
         let versionString = AppPreferences.shared.fluidAudioModelVersion
         if let model = downloadableFluidAudioModels.first(where: { $0.version == versionString }) {
             try await downloadFluidAudioModel(model)
+        }
+    }
+
+    @MainActor
+    func downloadQwen3Model(_ model: SettingsQwen3Model) async throws {
+        guard !isDownloading else { return }
+
+        isDownloading = true
+        downloadingModelName = model.name
+        downloadProgress = 0.0
+
+        if let index = downloadableQwen3Models.firstIndex(where: { $0.id == model.id }) {
+            downloadableQwen3Models[index].downloadProgress = 0.0
+        }
+
+        var wasCancelled = false
+
+        downloadTask = Task {
+            do {
+                let variant: Qwen3AsrVariant = model.variant == "int8" ? .int8 : .f32
+
+                guard !Task.isCancelled else {
+                    await MainActor.run {
+                        self.isDownloading = false
+                        self.downloadingModelName = nil
+                        self.downloadProgress = 0.0
+                        if let index = self.downloadableQwen3Models.firstIndex(where: { $0.id == model.id }) {
+                            self.downloadableQwen3Models[index].downloadProgress = 0.0
+                        }
+                    }
+                    throw CancellationError()
+                }
+
+                let directory = try await Qwen3AsrModels.download(variant: variant)
+
+                guard !Task.isCancelled else {
+                    await MainActor.run {
+                        self.isDownloading = false
+                        self.downloadingModelName = nil
+                        self.downloadProgress = 0.0
+                        if let index = self.downloadableQwen3Models.firstIndex(where: { $0.id == model.id }) {
+                            self.downloadableQwen3Models[index].downloadProgress = 0.0
+                        }
+                    }
+                    throw CancellationError()
+                }
+
+                // Verify models load correctly
+                let manager = Qwen3AsrManager()
+                try await manager.loadModels(from: directory)
+
+                await MainActor.run {
+                    if let index = downloadableQwen3Models.firstIndex(where: { $0.id == model.id }) {
+                        downloadableQwen3Models[index].isDownloaded = true
+                        downloadableQwen3Models[index].downloadProgress = 1.0
+                    }
+                    isDownloading = false
+                    downloadingModelName = nil
+                    downloadProgress = 1.0
+
+                    Task { @MainActor in
+                        TranscriptionService.shared.reloadEngine()
+                    }
+                }
+            } catch is CancellationError {
+                wasCancelled = true
+                await MainActor.run {
+                    isDownloading = false
+                    downloadingModelName = nil
+                    downloadProgress = 0.0
+                    if let index = downloadableQwen3Models.firstIndex(where: { $0.id == model.id }) {
+                        downloadableQwen3Models[index].downloadProgress = 0.0
+                    }
+                }
+            } catch {
+                if Task.isCancelled {
+                    wasCancelled = true
+                    await MainActor.run {
+                        isDownloading = false
+                        downloadingModelName = nil
+                        downloadProgress = 0.0
+                        if let index = downloadableQwen3Models.firstIndex(where: { $0.id == model.id }) {
+                            downloadableQwen3Models[index].downloadProgress = 0.0
+                        }
+                    }
+                } else {
+                    await MainActor.run {
+                        isDownloading = false
+                        downloadingModelName = nil
+                        downloadProgress = 0.0
+                        if let index = downloadableQwen3Models.firstIndex(where: { $0.id == model.id }) {
+                            downloadableQwen3Models[index].downloadProgress = 0.0
+                        }
+                    }
+                    throw error
+                }
+            }
+        }
+
+        do {
+            try await downloadTask?.value
+        } catch is CancellationError {
+            wasCancelled = true
+        } catch {
+            if !wasCancelled {
+                throw error
+            }
         }
     }
 }
@@ -591,11 +719,15 @@ struct SettingsView: View {
             previousModelURL = viewModel.selectedModelURL
             if viewModel.selectedEngine == "fluidaudio" {
                 viewModel.initializeFluidAudioModels()
+            } else if viewModel.selectedEngine == "qwen3" {
+                viewModel.initializeQwen3Models()
             }
         }
         .onChange(of: viewModel.selectedEngine) { _, newEngine in
             if newEngine == "fluidaudio" {
                 viewModel.initializeFluidAudioModels()
+            } else if newEngine == "qwen3" {
+                viewModel.initializeQwen3Models()
             }
         }
         .onChange(of: viewModel.fluidAudioModelVersion) { _, _ in
@@ -622,6 +754,7 @@ struct SettingsView: View {
                     
                     Picker("Engine", selection: $viewModel.selectedEngine) {
                         Text("Parakeet").tag("fluidaudio")
+                        Text("Qwen3").tag("qwen3")
                         Text("Whisper").tag("whisper")
                     }
                     .pickerStyle(.segmented)
@@ -689,6 +822,74 @@ struct SettingsView: View {
                                     .help("Open models directory")
                                 }
                                 Text(WhisperModelManager.shared.modelsDirectory.path)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .textSelection(.enabled)
+                                    .padding(8)
+                                    .background(Color(.textBackgroundColor).opacity(0.5))
+                                    .cornerRadius(6)
+                            }
+                            .padding(.top, 8)
+                        }
+                    } else if viewModel.selectedEngine == "qwen3" {
+                        VStack(alignment: .leading, spacing: 16) {
+                            Text("Qwen3 ASR Model")
+                                .font(.headline)
+                                .foregroundColor(.primary)
+
+                            Text("Download Models")
+                                .font(.headline)
+                                .foregroundColor(.primary)
+                                .padding(.top, 8)
+
+                            ScrollView {
+                                VStack(spacing: 12) {
+                                    ForEach($viewModel.downloadableQwen3Models) { $model in
+                                        Qwen3ModelDownloadItemView(model: $model, viewModel: viewModel)
+                                    }
+                                }
+                            }
+                            .frame(maxHeight: 200)
+
+                            if viewModel.isDownloading {
+                                VStack(spacing: 8) {
+                                    HStack {
+                                        ProgressView()
+                                            .progressViewStyle(CircularProgressViewStyle())
+
+                                        Spacer()
+
+                                        Button("Cancel") {
+                                            viewModel.cancelDownload()
+                                        }
+                                        .buttonStyle(.bordered)
+                                    }
+
+                                    if let downloadingName = viewModel.downloadingModelName {
+                                        Text("Downloading: \(downloadingName)")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                .padding(.top, 8)
+                            }
+
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text("Models Directory:")
+                                        .font(.subheadline)
+                                    Button(action: {
+                                        let cacheDir = Qwen3AsrModels.defaultCacheDirectory()
+                                        let parentDir = cacheDir.deletingLastPathComponent()
+                                        NSWorkspace.shared.open(parentDir)
+                                    }) {
+                                        Label("Open Folder", systemImage: "folder")
+                                            .font(.subheadline)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .help("Open models directory")
+                                }
+                                Text(Qwen3AsrModels.defaultCacheDirectory().deletingLastPathComponent().path)
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                                     .textSelection(.enabled)
@@ -1199,9 +1400,30 @@ struct SettingsFluidAudioModels {
     ]
 }
 
+struct SettingsQwen3Model: Identifiable {
+    let id = UUID()
+    let name: String
+    let variant: String
+    var isDownloaded: Bool
+    let description: String
+    var downloadProgress: Double = 0.0
+}
+
+struct SettingsQwen3Models {
+    static let availableModels = [
+        SettingsQwen3Model(
+            name: "Qwen3 ASR",
+            variant: "f32",
+            isDownloaded: false,
+            description: "30 languages incl. Chinese/Japanese/Korean, ~2.5 GB"
+        )
+    ]
+}
+
 enum OnboardingModelType {
     case whisper(url: URL, size: Int)
     case parakeet(version: String)
+    case qwen3(variant: String)
 }
 
 struct OnboardingUnifiedModel: Identifiable {
@@ -1235,6 +1457,12 @@ struct OnboardingUnifiedModels {
             isDownloaded: false,
             description: "Fastest processing and English-only, higher recall",
             type: .parakeet(version: "v2")
+        ),
+        OnboardingUnifiedModel(
+            name: "Qwen3 ASR",
+            isDownloaded: false,
+            description: "30 languages incl. Chinese/Japanese/Korean",
+            type: .qwen3(variant: "f32")
         ),
         OnboardingUnifiedModel(
             name: "Whisper Medium",
@@ -1350,6 +1578,88 @@ struct FluidAudioModelDownloadItemView: View {
                 viewModel.fluidAudioModelVersion = model.version
             }
         }
+        .alert("Download Error", isPresented: $showError) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(errorMessage)
+        }
+    }
+}
+
+struct Qwen3ModelDownloadItemView: View {
+    @Binding var model: SettingsQwen3Model
+    @ObservedObject var viewModel: SettingsViewModel
+    @State private var showError = false
+    @State private var errorMessage = ""
+
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(model.name)
+                        .font(.subheadline)
+                        .fontWeight(.medium)
+
+                    if model.isDownloaded {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .foregroundColor(.blue)
+                            .imageScale(.small)
+                    }
+                }
+
+                Text(model.description)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                if viewModel.isDownloading && viewModel.downloadingModelName == model.name {
+                    ProgressView()
+                        .progressViewStyle(CircularProgressViewStyle())
+                        .scaleEffect(0.7)
+                        .padding(.top, 4)
+                } else if model.downloadProgress > 0 && model.downloadProgress < 1 {
+                    ProgressView(value: model.downloadProgress)
+                        .progressViewStyle(LinearProgressViewStyle())
+                        .frame(height: 6)
+                        .padding(.top, 4)
+                }
+            }
+
+            Spacer()
+
+            if viewModel.isDownloading && viewModel.downloadingModelName == model.name {
+                Button("Cancel") {
+                    viewModel.cancelDownload()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            } else if model.isDownloaded {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundColor(.green)
+                    .imageScale(.large)
+            } else {
+                Button(action: {
+                    Task {
+                        do {
+                            try await viewModel.downloadQwen3Model(model)
+                        } catch is CancellationError {
+                            // Don't show error for manual cancellation
+                        } catch {
+                            errorMessage = error.localizedDescription
+                            showError = true
+                        }
+                    }
+                }) {
+                    Label("Download", systemImage: "arrow.down.circle")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(viewModel.isDownloading)
+            }
+        }
+        .padding(12)
+        .background(Color(.controlBackgroundColor).opacity(0.5))
+        .cornerRadius(8)
+        .contentShape(Rectangle())
         .alert("Download Error", isPresented: $showError) {
             Button("OK", role: .cancel) {}
         } message: {
