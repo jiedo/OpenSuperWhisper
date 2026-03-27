@@ -44,8 +44,8 @@ class Qwen3Engine: TranscriptionEngine {
 
         guard !isCancelled else { throw CancellationError() }
 
-        // Determine language hint
-        let languageHint: String? = settings.selectedLanguage == "auto" ? nil : settings.selectedLanguage
+        // Determine language hint — default to Chinese for Qwen3
+        let languageHint: String? = settings.selectedLanguage == "auto" ? "zh" : settings.selectedLanguage
 
         // Split into 30-second chunks if needed
         let sampleRate = 16000
@@ -82,6 +82,11 @@ class Qwen3Engine: TranscriptionEngine {
         var processedText = results.joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
+        // Filter out non-target language characters when Chinese is selected
+        if settings.selectedLanguage == "zh" {
+            processedText = Self.filterChineseEnglish(processedText)
+        }
+
         if settings.shouldApplyAsianAutocorrect && !processedText.isEmpty {
             processedText = AutocorrectWrapper.format(processedText)
         }
@@ -103,5 +108,26 @@ class Qwen3Engine: TranscriptionEngine {
             "ar", "tr", "ru", "de", "fr", "es", "pt", "it", "nl", "pl",
             "sv", "da", "fi", "cs", "fil", "fa", "el", "hu", "mk", "ro"
         ]
+    }
+
+    // MARK: - Language Filtering
+
+    /// Keep only Chinese characters, English/ASCII, and common punctuation.
+    /// Strips Japanese kana, Korean hangul, and other scripts.
+    private static func filterChineseEnglish(_ text: String) -> String {
+        let filtered = text.unicodeScalars.filter { s in
+            let v = s.value
+            if v <= 0x7F { return true }                    // ASCII
+            if (0x4E00...0x9FFF).contains(v) { return true }  // CJK Unified Ideographs
+            if (0x3400...0x4DBF).contains(v) { return true }  // CJK Extension A
+            if (0x20000...0x2A6DF).contains(v) { return true } // CJK Extension B
+            if (0x3000...0x3003).contains(v) { return true }  // CJK punctuation (。、〃)
+            if (0x3008...0x3011).contains(v) { return true }  // CJK brackets 〈〉《》「」
+            if (0xFF01...0xFF5E).contains(v) { return true }  // Fullwidth ASCII forms
+            if (0x00A0...0x024F).contains(v) { return true }  // Latin extended
+            return false
+        }
+        return String(String.UnicodeScalarView(filtered))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
